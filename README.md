@@ -327,6 +327,13 @@ python evaluate.py \
 `--max-samples 0` evaluates all 25,766 test images. Positive values are useful only for
 pipeline checks and should not be reported as the full SpiS-GAN FID.
 
+Add `--preview-samples 32 --preview-page-size 8 --preview-dir outputs/spisgan/previews`
+to export the first 32 references as PNG galleries. Each row shows the reference,
+its ground-truth transcript used as the query, and the generated image used for
+FID/KID. The directory also contains `samples.jsonl` with the word and writer IDs.
+Use `--preview-samples -1` to export every evaluated reference. The preview limit
+controls gallery size independently of the number of samples used for FID/KID.
+
 ### Evaluate a checkpoint from Hugging Face
 
 The eval-only helper accepts a full Hub URL, `hf://` URI, or model repository ID. It
