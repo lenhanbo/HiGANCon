@@ -45,7 +45,7 @@ evaluation:
   # higan keeps the existing evaluator; spisgan requires the official 339/161 HDF5 split.
   setup: spisgan
   max_samples: 0
-  fid_kid_protocol: higan
+  fid_kid_protocol: spisgan
   seed: 123456
   skip_hwd: false
   preview_samples: 0
