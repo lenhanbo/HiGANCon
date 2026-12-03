@@ -6,6 +6,7 @@ import math
 import random
 import time
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import torch
@@ -18,7 +19,7 @@ from higan_contrastive.checkpoint import (file_hash,
                                           legacy_config_hash_without_architecture,
                                           legacy_config_hash_without_evaluation_setup)
 from higan_contrastive.data import collate_words, load_experiment_dataset
-from higan_contrastive.eval_preview import save_evaluation_previews
+from higan_contrastive.eval_preview import save_evaluation_previews, word_image
 from higan_contrastive.metrics import (HWD_VGG16_URL, handwriting_distance,
                                        load_hwd_backbone)
 from lib.alphabet import Alphabets, get_lexicon
@@ -31,7 +32,7 @@ from networks.multiscale_generator import (
 from networks.module import Recognizer, StyleEncoder, WriterIdentifier
 
 
-def edit_distance(left: str, right: str) -> int:
+def edit_distance(left: Sequence[str], right: Sequence[str]) -> int:
     row = list(range(len(right) + 1))
     for i, a in enumerate(left, 1):
         nxt = [i]
@@ -90,6 +91,17 @@ def update_error_totals(totals: dict[str, int], truths: list[str],
 def error_rates(totals: dict[str, int]) -> tuple[float, float]:
     return (totals["char_errors"] / max(1, totals["char_total"]),
             totals["word_errors"] / max(1, totals["word_total"]))
+
+
+def save_sample_image(root: Path, sample_index: int, kind: str, image: torch.Tensor,
+                      target: str, prediction: str) -> dict:
+    path = Path("images") / f"{sample_index:06d}_{kind}.png"
+    word_image(image).save(root / path)
+    counts = dict.fromkeys(("char_errors", "char_total", "word_errors", "word_total"), 0)
+    update_error_totals(counts, [target], [prediction])
+    cer, wer = error_rates(counts)
+    return {"image": path.as_posix(), "target": target, "prediction": prediction,
+            "cer": cer, "wer": wer, **counts}
 
 
 def torchvision_inception_features(model, images: list[torch.Tensor],
@@ -285,6 +297,9 @@ def evaluate(args) -> dict:
                   or str(getattr(cfg.evaluation, "setup", "higan")))
     if eval_setup not in ("higan", "spisgan"):
         raise ValueError(f"Unknown evaluation setup: {eval_setup}")
+    per_image_dir = getattr(args, "per_image_dir", None)
+    if per_image_dir and eval_setup == "spisgan":
+        raise ValueError("--per-image-dir requires --eval-setup higan")
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
     print(f"[eval] setup={eval_setup} device={device} checkpoint={args.checkpoint}", flush=True)
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
@@ -400,6 +415,10 @@ def evaluate(args) -> dict:
     diversities = []
     eval_generator = torch.Generator(device=device)
     eval_generator.manual_seed(int(args.eval_seed))
+    sample_rows = []
+    sample_root = Path(per_image_dir) if per_image_dir else None
+    if sample_root is not None:
+        (sample_root / "images").mkdir(parents=True, exist_ok=True)
     for batch_index, batch in enumerate(loader, 1):
         if args.max_samples > 0:
             remaining = args.max_samples - len(real_images)
@@ -489,6 +508,28 @@ def evaluate(args) -> dict:
             sample_index = len(real_images)
             real_images.append(real_image)
             fake_images.append(fake_image)
+            if sample_root is not None:
+                views = {
+                    "real": (reference_image, batch["texts"][index], real_predictions[index]),
+                    "same_text": (fake_image, batch["texts"][index], same_predictions[index]),
+                    "different_text": (
+                        different_generated[index, :, :, :int(different_generated_lens[index])],
+                        different_queries[index], different_predictions[index]),
+                }
+                if oov_generated is not None and oov_generated_lens is not None:
+                    views["oov_text"] = (
+                        oov_generated[index, :, :, :int(oov_generated_lens[index])],
+                        oov_texts[index], oov_predictions[index])
+                sample_rows.append({
+                    "sample_index": sample_index,
+                    "word_id": batch["word_ids"][index],
+                    "writer_id": batch["writer_ids"][index],
+                    "recognizer_mode": "independent" if independent else "diagnostic",
+                    "views": {
+                        kind: save_sample_image(sample_root, sample_index, kind, *view)
+                        for kind, view in views.items()
+                    },
+                })
             if index < preview_count:
                 gallery_image = gallery_generated[index, :, :, :int(gallery_lens[index])].cpu()
                 preview_samples.append({
@@ -516,14 +557,25 @@ def evaluate(args) -> dict:
                 f"{rate:.2f} samples/s | elapsed {elapsed:.1f}s | ETA {eta:.1f}s",
                 flush=True,
             )
+    if sample_root is not None:
+        sample_report = sample_root / "samples.jsonl"
+        with sample_report.open("w", encoding="utf-8") as handle:
+            for row in sample_rows:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(f"[eval] per-image report written to {sample_report}", flush=True)
     del G, E, W, R, checkpoint
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     max_img_width = int(cfg.char_width) * int(cfg.training.max_word_len)
-    print(f"[eval] generation complete; computing {args.fid_kid_protocol} FID/KID", flush=True)
-    fid_value, kid_value, protocol_metadata = fid_kid_for_protocol(
-        args.fid_kid_protocol, real_images, fake_images, device, max_img_width)
-    print(f"[eval] FID/KID complete: fid={fid_value:.6f} kid={kid_value:.6f}", flush=True)
+    if len(real_images) == 1:
+        fid_value = kid_value = None
+        protocol_metadata = {"fid_kid_protocol": args.fid_kid_protocol}
+        print("[eval] FID/KID require at least two samples; skipping", flush=True)
+    else:
+        print(f"[eval] generation complete; computing {args.fid_kid_protocol} FID/KID", flush=True)
+        fid_value, kid_value, protocol_metadata = fid_kid_for_protocol(
+            args.fid_kid_protocol, real_images, fake_images, device, max_img_width)
+        print(f"[eval] FID/KID complete: fid={fid_value:.6f} kid={kid_value:.6f}", flush=True)
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     real_cer, real_wer = error_rates(errors["real"])
@@ -551,6 +603,8 @@ def evaluate(args) -> dict:
                "multiscale_gate_values": multiscale_gate_values,
                "eval_seed": int(args.eval_seed), "dataset_format": args.dataset_format,
                **protocol_metadata}
+    if sample_root is not None:
+        metrics["per_image_report"] = str(sample_report)
     if args.skip_hwd:
         metrics.update({"hwd": None, "hwd_skipped": True})
         print("[eval] HWD skipped", flush=True)
@@ -563,9 +617,10 @@ def evaluate(args) -> dict:
                         "hwd_writers": len(set(hwd_writers)),
                         "hwd_backbone": args.hwd_checkpoint or HWD_VGG16_URL})
         print(f"[eval] HWD complete: hwd={hwd_value:.6f}", flush=True)
-    print("[eval] computing writer retrieval metrics", flush=True)
-    metrics.update(retrieval_metrics(torch.cat(embeddings), torch.cat(writer_labels)))
-    print("[eval] writer retrieval complete", flush=True)
+    if len(real_images) > 1:
+        print("[eval] computing writer retrieval metrics", flush=True)
+        metrics.update(retrieval_metrics(torch.cat(embeddings), torch.cat(writer_labels)))
+        print("[eval] writer retrieval complete", flush=True)
     preview_pages = []
     if preview_samples:
         preview_root = (Path(args.preview_dir) if args.preview_dir else
@@ -600,6 +655,8 @@ def main() -> None:
                         help="Evaluation orchestration; defaults to evaluation.setup in YAML")
     parser.add_argument("--max-samples", type=int, default=0,
                         help="Maximum unique test images; 0 evaluates the full manifest")
+    parser.add_argument("--per-image-dir", default=None,
+                        help="Save individual PNGs and recognition results for each HiGAN test sample")
     parser.add_argument("--fid-kid-protocol", choices=("higan", "torchvision"), default="higan",
                         help="higan reproduces upstream FID/KID preprocessing, weights, and KID x100")
     parser.add_argument("--eval-seed", type=int, default=123456,

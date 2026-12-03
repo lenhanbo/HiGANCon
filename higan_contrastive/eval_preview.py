@@ -10,12 +10,17 @@ import torch
 from PIL import Image, ImageDraw
 
 
+def word_image(tensor: torch.Tensor) -> Image.Image:
+    """Convert a cropped HiGAN tensor to a grayscale image at its original size."""
+    pixels = tensor.detach().float().cpu()[0].clamp(-1, 1)
+    array = ((1.0 - (pixels + 1.0) / 2.0) * 255.0).round().byte().numpy()
+    return Image.fromarray(np.ascontiguousarray(array), mode="L")
+
+
 def _word_image(tensor: torch.Tensor, panel_width: int = 320,
                 panel_height: int = 64) -> Image.Image:
     """Render an internal HiGAN tensor as black ink on a fixed white panel."""
-    pixels = tensor.detach().float().cpu()[0].clamp(-1, 1)
-    array = ((1.0 - (pixels + 1.0) / 2.0) * 255.0).round().byte().numpy()
-    word = Image.fromarray(np.ascontiguousarray(array), mode="L")
+    word = word_image(tensor)
     scale = min(panel_width / max(1, word.width), panel_height / max(1, word.height))
     resized = word.resize((max(1, round(word.width * scale)),
                            max(1, round(word.height * scale))), Image.Resampling.BILINEAR)

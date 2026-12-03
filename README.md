@@ -212,6 +212,17 @@ or `--eval-skip-hwd` when the HWD backbone is unavailable.
 
 ## Evaluation
 
+For per-image analysis, add `--per-image-dir runs/eval_samples` to the HiGAN
+evaluation command. Use `--max-samples 32` to inspect the first 32 test references,
+or omit the limit to export the full test split. The directory contains individual
+PNG files and `samples.jsonl`, with one row per reference. Each row includes the
+word and writer IDs, plus the target transcript, recognized text, CER, WER, and edit
+counts for the real, same-text, different-text, and available OOV images. Image
+paths are relative to the export directory. Supply the same independent recognizer
+checkpoint for all model comparisons. Rows produced with the training recognizer
+are marked `diagnostic`. For a quick single-image check, use
+`--max-samples 1 --skip-hwd`. The main report records null FID and KID for one sample.
+
 ```bash
 python evaluate.py \
   --config configs/config.yaml \
